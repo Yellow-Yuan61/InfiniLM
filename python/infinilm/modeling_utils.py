@@ -306,6 +306,9 @@ def load_model_state_dict_by_file(
     remapper = _WEIGHT_REMAPPER.get(model_type)
     is_qwen35 = remapper in (_remap_qwen3_5, _remap_qwen3_5_moe)
     is_baichuan2 = remapper is _remap_baichuan and _is_baichuan2(model.hf_config)
+    is_gemma4_unified = remapper is _remap_gemma4_unified
+    if is_gemma4_unified:
+        _gemma4_unified_checkpoint_begin()
     tie_embedding_key = (
         "backbone.embeddings.weight"
         if remapper is _remap_mamba
@@ -330,6 +333,7 @@ def load_model_state_dict_by_file(
                 _remap_qwen3_5_moe,
                 _remap_clover_moe,
                 _remap_kimi_k3,
+                _remap_gemma4_unified,
             )
             or (
                 remapper is _remap_baichuan
@@ -563,6 +567,9 @@ def load_model_state_dict_by_file(
             already_loaded_keys.append("lm_head.weight")
             del lm_head_tensor
             embed_tokens_torch_unscaled = None
+
+    if is_gemma4_unified:
+        _gemma4_unified_checkpoint_finish(model_keys, already_loaded_keys)
 
     # Native finalization remains the sole required-name/Ready boundary.
     model.process_weights_after_loading()
@@ -1335,6 +1342,247 @@ def _remap_clover_moe(state_dict, config, *, defer_tie=False):
     return _remap_qwen3_5_moe(state_dict, wrapped, defer_tie=defer_tie)
 
 
+# ----------------------------------------------------------------------------
+# gemma4_unified checkpoint remap (M4)
+# ----------------------------------------------------------------------------
+
+_GEMMA4_UNIFIED_LAYERS_PREFIX = "model.language_model.layers."
+_GEMMA4_UNIFIED_EMBED_KEY = "model.language_model.embed_tokens.weight"
+_GEMMA4_UNIFIED_NORM_KEY = "model.language_model.norm.weight"
+_GEMMA4_UNIFIED_LM_HEAD_KEY = "lm_head.weight"
+
+# Per-layer whitelist suffixes: HF key suffix == internal state_dict suffix (frozen
+# M3 naming table; mirrors csrc/models/gemma4_unified/gemma4_unified_checkpoint.cpp).
+_GEMMA4_UNIFIED_LAYER_COMMON_SUFFIXES = (
+    "layer_scalar",
+    "input_layernorm.weight",
+    "post_attention_layernorm.weight",
+    "pre_feedforward_layernorm.weight",
+    "post_feedforward_layernorm.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.o_proj.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight",
+)
+# Sliding layers own v_proj; full layers use attention_k_eq_v (HF v_proj is None).
+_GEMMA4_UNIFIED_LAYER_SLIDING_ONLY_SUFFIXES = ("self_attn.v_proj.weight",)
+_GEMMA4_UNIFIED_BIAS_COMMON_SUFFIXES = (
+    "self_attn.q_proj.bias",
+    "self_attn.k_proj.bias",
+    "self_attn.o_proj.bias",
+)
+_GEMMA4_UNIFIED_BIAS_SLIDING_ONLY_SUFFIXES = ("self_attn.v_proj.bias",)
+
+# M5 image-projector keys (10): the internal state_dict keys bound under
+# `model.embed_vision` follow the HF in-memory spelling; on-disk checkpoints (HF
+# `save_pretrained` + conversion_mapping.py:292-306) spell nine of them under
+# `model.vision_embedder.*` and flatten the projector to
+# `model.embed_vision.embedding_projection.weight`. Both spellings are accepted and
+# map to the single internal key (a shard carrying both is rejected as a collision).
+_GEMMA4_UNIFIED_VISION_DISK_ALIASES = {
+    "model.vision_embedder.patch_ln1.weight": "model.embed_vision.patch_ln1.weight",
+    "model.vision_embedder.patch_ln1.bias": "model.embed_vision.patch_ln1.bias",
+    "model.vision_embedder.patch_dense.weight": "model.embed_vision.patch_dense.weight",
+    "model.vision_embedder.patch_dense.bias": "model.embed_vision.patch_dense.bias",
+    "model.vision_embedder.patch_ln2.weight": "model.embed_vision.patch_ln2.weight",
+    "model.vision_embedder.patch_ln2.bias": "model.embed_vision.patch_ln2.bias",
+    "model.vision_embedder.pos_embedding": "model.embed_vision.pos_embedding",
+    "model.vision_embedder.pos_norm.weight": "model.embed_vision.pos_norm.weight",
+    "model.vision_embedder.pos_norm.bias": "model.embed_vision.pos_norm.bias",
+    "model.embed_vision.embedding_projection.weight": (
+        "model.embed_vision.multimodal_embedder.embedding_projection.weight"
+    ),
+}
+_GEMMA4_UNIFIED_VISION_INTERNAL_KEYS = frozenset(
+    _GEMMA4_UNIFIED_VISION_DISK_ALIASES.values()
+)
+# M6 audio-projector key (1): HF in-memory and on-disk spelling are identical and the
+# key maps onto the real bound weight under top-level child `model.embed_audio`.
+_GEMMA4_UNIFIED_AUDIO_PROJECTION_KEY = "model.embed_audio.embedding_projection.weight"
+# Skip-with-assert table: EMPTY since M6 (all 11 multimodal keys -- 10 vision from M5
+# and the audio projection key -- are real mapped weights). Kept as an empty frozenset
+# for callers/tests that reference the symbol.
+_GEMMA4_UNIFIED_SKIP_KEYS = frozenset()
+_GEMMA4_UNIFIED_REMAP_STATE = {"lm_head_seen": False}
+
+
+def _gemma4_unified_checkpoint_begin():
+    """Reset per-load tied-key tracking before a checkpoint is streamed."""
+    _GEMMA4_UNIFIED_REMAP_STATE["lm_head_seen"] = False
+
+
+def _gemma4_unified_constraints(config):
+    """Return validated (layer_types, attention_bias) for the M4 contract."""
+    if not isinstance(config, dict):
+        raise ValueError("gemma4_unified weight remap requires the model config dict")
+    text_config = config.get("text_config")
+    if not isinstance(text_config, dict):
+        raise ValueError("gemma4_unified config requires a text_config object")
+    num_layers = text_config.get("num_hidden_layers")
+    if type(num_layers) is not int or num_layers <= 0:
+        raise ValueError(
+            "gemma4_unified config requires a positive integer num_hidden_layers"
+        )
+    layer_types = text_config.get("layer_types")
+    if layer_types is None:
+        # Same HF default as Gemma4UnifiedTextConfig.__post_init__: 5:1
+        # sliding:full pattern, with the last layer forced to full_attention.
+        layer_types = [
+            "sliding_attention" if (i + 1) % 6 else "full_attention"
+            for i in range(num_layers)
+        ]
+        layer_types[-1] = "full_attention"
+    if not isinstance(layer_types, list) or len(layer_types) != num_layers:
+        raise ValueError(
+            "gemma4_unified config layer_types must have num_hidden_layers entries"
+        )
+    for layer_type in layer_types:
+        if layer_type not in ("sliding_attention", "full_attention"):
+            raise ValueError(f"unsupported gemma4_unified layer_type: {layer_type!r}")
+    # Mirrors M2 `read_attention_bias`: text_config wins, null/missing falls through
+    # to the top-level key, absent means false (HF default).
+    attention_bias = False
+    for scope in (text_config, config):
+        value = scope.get("attention_bias")
+        if value is None:
+            continue
+        if not isinstance(value, bool):
+            raise ValueError("gemma4_unified config attention_bias must be a boolean")
+        attention_bias = value
+        break
+    attention_k_eq_v = text_config.get(
+        "attention_k_eq_v", config.get("attention_k_eq_v", False)
+    )
+    if attention_k_eq_v is not True:
+        raise ValueError("gemma4_unified requires attention_k_eq_v=true")
+    return layer_types, attention_bias
+
+
+def _gemma4_unified_allowed_layer_suffixes(layer_type, attention_bias):
+    suffixes = set(_GEMMA4_UNIFIED_LAYER_COMMON_SUFFIXES)
+    if layer_type == "sliding_attention":
+        suffixes.update(_GEMMA4_UNIFIED_LAYER_SLIDING_ONLY_SUFFIXES)
+    if attention_bias:
+        suffixes.update(_GEMMA4_UNIFIED_BIAS_COMMON_SUFFIXES)
+        if layer_type == "sliding_attention":
+            suffixes.update(_GEMMA4_UNIFIED_BIAS_SLIDING_ONLY_SUFFIXES)
+    return suffixes
+
+
+def _remap_gemma4_unified(state_dict, config=None, *, defer_tie=False):
+    """Apply the gemma4_unified whitelist remap to one checkpoint shard.
+
+    Text keys coincide with the frozen internal state_dict keys; every incoming key
+    must be in the explicit whitelist, otherwise it is rejected (this also keeps
+    gemma4-family PLE/encoder keys out of this model). The 10 M5 image-projector keys
+    are mapped from either accepted spelling (internal `model.embed_vision.*` /
+    on-disk `model.vision_embedder.*` + flattened projector, see
+    `_GEMMA4_UNIFIED_VISION_DISK_ALIASES`) onto the single internal key; a shard that
+    carries both spellings of the same weight is rejected as a collision. The M6 audio
+    projection key (`model.embed_audio.embedding_projection.weight`) is a real mapped
+    key with a single accepted spelling (the skip table is empty). The tied
+    `lm_head.weight` (if the checkpoint stores it) is dropped because the C++ head is
+    a derived alias of `model.language_model.embed_tokens.weight`; only the embedding
+    key is loaded (single transfer). With `defer_tie=True` the caller owns tie
+    handling and `lm_head.weight` is kept under its own name.
+    """
+    layer_types, attention_bias = _gemma4_unified_constraints(config)
+    allowed_by_type = {
+        layer_type: _gemma4_unified_allowed_layer_suffixes(layer_type, attention_bias)
+        for layer_type in ("sliding_attention", "full_attention")
+    }
+    num_layers = len(layer_types)
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if key in _GEMMA4_UNIFIED_VISION_DISK_ALIASES:
+            new_key = _GEMMA4_UNIFIED_VISION_DISK_ALIASES[key]
+        elif key in _GEMMA4_UNIFIED_VISION_INTERNAL_KEYS:
+            new_key = key
+        elif key == _GEMMA4_UNIFIED_AUDIO_PROJECTION_KEY:
+            new_key = _GEMMA4_UNIFIED_AUDIO_PROJECTION_KEY
+        elif key == _GEMMA4_UNIFIED_LM_HEAD_KEY:
+            # Tied duplicate of embed_tokens.weight when a checkpoint stores both.
+            _GEMMA4_UNIFIED_REMAP_STATE["lm_head_seen"] = True
+            if not defer_tie:
+                continue
+            new_key = _GEMMA4_UNIFIED_LM_HEAD_KEY
+        elif key == _GEMMA4_UNIFIED_EMBED_KEY:
+            new_key = _GEMMA4_UNIFIED_EMBED_KEY
+        elif key == _GEMMA4_UNIFIED_NORM_KEY:
+            new_key = _GEMMA4_UNIFIED_NORM_KEY
+        elif key.startswith(_GEMMA4_UNIFIED_LAYERS_PREFIX):
+            rest = key[len(_GEMMA4_UNIFIED_LAYERS_PREFIX) :]
+            layer_str, sep, suffix = rest.partition(".")
+            if (
+                not sep
+                or not layer_str
+                or not all("0" <= ch <= "9" for ch in layer_str)
+                or (len(layer_str) > 1 and layer_str.startswith("0"))
+            ):
+                raise ValueError(
+                    f"malformed gemma4_unified layer checkpoint key: {key}"
+                )
+            layer_idx = int(layer_str)
+            if layer_idx >= num_layers:
+                raise ValueError(
+                    f"gemma4_unified checkpoint key layer index out of range: {key}"
+                )
+            if suffix not in allowed_by_type[layer_types[layer_idx]]:
+                raise ValueError(f"unexpected gemma4_unified checkpoint key: {key}")
+            new_key = f"{_GEMMA4_UNIFIED_LAYERS_PREFIX}{layer_idx}.{suffix}"
+        else:
+            raise ValueError(f"unexpected gemma4_unified checkpoint key: {key}")
+        if new_key in remapped:
+            raise ValueError(f"gemma4_unified weight remap collision: {new_key}")
+        remapped[new_key] = tensor
+    return remapped
+
+
+def _gemma4_unified_checkpoint_finish(model_keys, already_loaded_keys):
+    """Cross-shard assertions before native finalization.
+
+    * The tied lm_head was not loaded separately.
+    * Loaded keys equal the C++ bound key set minus the derived lm_head alias; since M6
+      all 11 multimodal keys (10 vision + the audio projection) are bound real weights,
+      so a checkpoint missing the audio projection key is reported here as not loaded.
+    * The skip table is empty since M6 (no skip-with-assert key remains).
+    """
+    state = _GEMMA4_UNIFIED_REMAP_STATE
+    try:
+        bound_keys = set(model_keys)
+        loaded_keys = set(already_loaded_keys)
+        if _GEMMA4_UNIFIED_LM_HEAD_KEY in loaded_keys:
+            raise ValueError(
+                "gemma4_unified tied lm_head.weight must not be loaded separately; "
+                "it is a derived alias of model.language_model.embed_tokens.weight"
+            )
+        expected_loaded = bound_keys - {_GEMMA4_UNIFIED_LM_HEAD_KEY}
+        missing = sorted(expected_loaded - loaded_keys)
+        unexpected = sorted(loaded_keys - bound_keys)
+        if missing:
+            detail = ", ".join(missing)
+            if state["lm_head_seen"] and _GEMMA4_UNIFIED_EMBED_KEY in missing:
+                detail += (
+                    " (checkpoint stored the tied lm_head.weight without "
+                    "model.language_model.embed_tokens.weight)"
+                )
+            raise ValueError(
+                "gemma4_unified checkpoint remap did not load required "
+                f"key(s): {detail}"
+            )
+        if unexpected:
+            raise ValueError(
+                "gemma4_unified checkpoint remap produced non-whitelisted key(s): "
+                + ", ".join(unexpected)
+            )
+    finally:
+        _gemma4_unified_checkpoint_begin()
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1347,4 +1595,5 @@ _WEIGHT_REMAPPER = {
     "clover_moe": _remap_clover_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "gemma4_unified": _remap_gemma4_unified,
 }
